@@ -14,7 +14,6 @@ services:
     - thermald.service
     - power-profiles-daemon.service
     - earlyoom.service
-    - bluetooth.service
     - docker.service
     - NetworkManager.service
     - libvirtd.service

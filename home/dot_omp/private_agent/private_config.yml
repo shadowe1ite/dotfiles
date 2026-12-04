@@ -26,8 +26,8 @@ memory:
 update:
   auto: true
 modelRoles:
-  default: openai-codex/gpt-daybreak-blue-latest:high
-  smol: openai-codex/gpt-6-luna:xhigh
+  default: nvidia/thinkingmachines/inkling-2-small:xhigh
+  smol: omniroute/amd-cn/Inkling-2-Mini:xhigh
   judge: amd-radeon-judge/d3
 defaultThinkingLevel: auto
 retry:
@@ -43,10 +43,10 @@ ttsr:
 hideThinkingBlock: true
 extendedContext: false
 mnemopi:
-  embeddingApiUrl: https://generativelanguage.googleapis.com/v1beta/openai/
-  embeddingModel: gemini-embedding-001
-  embeddingInputType: false
-  scoping: global
+  embeddingApiUrl: https://integrate.api.nvidia.com/v1
+  embeddingModel: nvidia/nemotron-3.5-embed-1b
+  embeddingInputType: true
+  scoping: per-project-tagged
 codexResets:
   autoRedeem5h: "no"
 dev:
