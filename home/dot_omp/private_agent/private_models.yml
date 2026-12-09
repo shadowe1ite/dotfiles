@@ -54,3 +54,11 @@ providers:
     auth: apiKey
     discovery:
       type: openai-models-list
+
+  bridgebox:
+    baseUrl: http://amd:20129/v1
+    api: openai-completions
+    apiKey: sk-bb-8f388a8ef04931b96aad1c9839dbbd19f2f65d77
+    auth: apiKey
+    discovery:
+      type: openai-models-list

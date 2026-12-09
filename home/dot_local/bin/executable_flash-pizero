@@ -1,0 +1,184 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Raspberry Pi OS Lite (32-bit), verified on a Pi Zero W. Update both hashes
+# together when deliberately moving to a newer release.
+readonly RELEASE=2026-12-04
+readonly IMAGE="${RELEASE}-raspios-trixie-armhf-lite.img.xz"
+readonly IMAGE_URL="https://downloads.raspberrypi.com/raspios_lite_armhf/images/raspios_lite_armhf-${RELEASE}/${IMAGE}"
+readonly ARCHIVE_SHA256=2e02975f48a646685f55cfb131585189216b54c71a271d985a16b56c64740b0f
+readonly DISK_SHA256=133c9ecc4edef6b53f60a23b55126684f36fc5cd2012b5b929def43980dfcb4c
+readonly DISK_BYTES=2818572288
+readonly USERNAME=shadow
+readonly HOSTNAME=pi
+
+fail() { printf 'flash-pizero: %s\n' "$*" >&2; exit 1; }
+
+check_device() {
+    local device=$1
+    [[ -b $device && $(lsblk -dn -o TYPE "$device" | xargs) == disk ]] || fail "not a disk: $device"
+    [[ $(lsblk -dn -o RM "$device" | xargs) == 1 ]] || fail "not removable: $device"
+    [[ $(lsblk -dn -b -o SIZE "$device" | xargs) -gt $DISK_BYTES ]] || fail "card is too small: $device"
+    [[ -z $(lsblk -nr -o MOUNTPOINTS "$device" | xargs) ]] || fail "unmount every partition of $device first"
+}
+
+root_flash() {
+    [[ $EUID -eq 0 ]] || fail 'internal flashing step requires root'
+    local device=$1 archive=$2 workdir=$3
+    local root="$workdir/root" boot="$workdir/boot" disk_id actual_hash suffix
+    local boot_partition root_partition
+    check_device "$device"
+    mapfile -t settings < "$workdir/settings"
+    [[ ${#settings[@]} -eq 5 && ${settings[0]} == "$USERNAME" && ${settings[1]} == "$HOSTNAME" ]] || fail 'invalid provisioning settings'
+    local ssid=${settings[2]} psk=${settings[3]} password_hash=${settings[4]}
+    [[ -n $ssid && -n $psk && $password_hash == '$6$'* ]] || fail 'missing Wi-Fi secret or password hash'
+    suffix=
+    [[ $device =~ [0-9]$ ]] && suffix=p
+    boot_partition="${device}${suffix}1"
+    root_partition="${device}${suffix}2"
+    mkdir -p "$root" "$boot"
+    cleanup_mounts() {
+        if mountpoint -q "$boot"; then umount "$boot"; fi
+        if mountpoint -q "$root"; then umount "$root"; fi
+    }
+    trap cleanup_mounts EXIT
+
+    printf 'Writing %s to %s (existing contents will be erased)...\n' "$IMAGE" "$device"
+    xz -dc "$archive" | dd of="$device" bs=1M iflag=fullblock oflag=direct conv=fsync status=progress
+    blockdev --flushbufs "$device"
+    partprobe "$device"
+    udevadm settle
+
+    printf 'Reading back and hashing the entire image...\n'
+    actual_hash=$(dd if="$device" bs=1M count=$((DISK_BYTES / 1048576)) iflag=fullblock,direct status=none | sha256sum | cut -d' ' -f1)
+    [[ $actual_hash == "$DISK_SHA256" ]] || fail 'read-back differs from the official image; do not boot this card (try another reader or card)'
+
+    disk_id=$(sfdisk -d "$device" | sed -n 's/^label-id: 0x//p')
+    [[ $disk_id =~ ^[0-9a-f]{8}$ ]] || fail 'unexpected partition table'
+    parted -s "$device" resizepart 2 100%
+    partprobe "$device"
+    udevadm settle
+    e2fsck -f -p "$root_partition"
+    resize2fs "$root_partition"
+    mount "$root_partition" "$root"
+    mount "$boot_partition" "$boot"
+
+    [[ $(blkid -s PARTUUID -o value "$root_partition") == "${disk_id}-02" ]] || fail 'root PARTUUID changed during expansion'
+    grep -Fq "root=PARTUUID=${disk_id}-02" "$boot/cmdline.txt" || fail 'boot root PARTUUID does not match the card'
+    grep -Fq "PARTUUID=${disk_id}-02" "$root/etc/fstab" || fail 'fstab root PARTUUID does not match the card'
+    grep -Fq "PARTUUID=${disk_id}-01" "$root/etc/fstab" || fail 'fstab boot PARTUUID does not match the card'
+    grep -Fq ' rootwait resize' "$boot/cmdline.txt" || fail 'unexpected first-boot resize configuration'
+    sed -i 's/ rootwait resize/ rootwait/' "$boot/cmdline.txt"
+
+    printf '%s:%s\n' "$USERNAME" "$password_hash" > "$boot/userconf.txt"
+    touch "$boot/ssh"
+    printf '%s\n' "$HOSTNAME" > "$root/etc/hostname"
+    sed -i 's/raspberrypi/pi/g' "$root/etc/hosts"
+
+    umask 077
+    cat > "$root/etc/NetworkManager/system-connections/preconfigured.nmconnection" <<EOF
+[connection]
+id=preconfigured
+uuid=$(cat /proc/sys/kernel/random/uuid)
+type=wifi
+
+[wifi]
+mode=infrastructure
+ssid=$ssid
+
+[ipv4]
+method=auto
+
+[ipv6]
+addr-gen-mode=default
+method=auto
+
+[proxy]
+
+[wifi-security]
+key-mgmt=wpa-psk
+psk=$psk
+EOF
+    chmod 600 "$root/etc/NetworkManager/system-connections/preconfigured.nmconnection"
+    local state="$root/var/lib/NetworkManager/NetworkManager.state"
+    if grep -q '^WirelessEnabled=' "$state"; then
+        sed -i 's/^WirelessEnabled=.*/WirelessEnabled=true/' "$state"
+    elif [[ -f $state ]]; then
+        printf 'WirelessEnabled=true\n' >> "$state"
+    else
+        printf '[main]\nWirelessEnabled=true\n' > "$state"
+    fi
+    # systemd-rfkill stores 1 for blocked, 0 for unblocked on the Zero W.
+    printf '0\n' > "$root/var/lib/systemd/rfkill/platform-20300000.mmcnr:wlan"
+    mkdir -p "$root/etc/systemd/journald.conf.d" "$root/var/log/journal"
+    printf '[Journal]\nStorage=persistent\nSystemMaxUse=64M\n' > "$root/etc/systemd/journald.conf.d/99-pi-diagnostics.conf"
+    printf '[logging]\nlevel=DEBUG\ndomains=WIFI,SUPPLICANT,DEVICE,IP4,DHCP4\n' > "$root/etc/NetworkManager/conf.d/99-pi-diagnostics.conf"
+
+    grep -Fxq 'WirelessEnabled=true' "$state" || fail 'Wi-Fi was not enabled'
+    [[ $(cat "$root/var/lib/systemd/rfkill/platform-20300000.mmcnr:wlan") == 0 ]] || fail 'Wi-Fi remains blocked'
+    grep -Fxq "psk=$psk" "$root/etc/NetworkManager/system-connections/preconfigured.nmconnection" || fail 'Wi-Fi password was not written'
+    grep -Fxq "ssid=$ssid" "$root/etc/NetworkManager/system-connections/preconfigured.nmconnection" || fail 'Wi-Fi SSID was not written'
+    grep -Fxq "$USERNAME:$password_hash" "$boot/userconf.txt" || fail 'account was not configured'
+    [[ -e $boot/ssh && $(cat "$root/etc/hostname") == "$HOSTNAME" ]] || fail 'SSH or hostname missing'
+    sync
+    cleanup_mounts
+    trap - EXIT
+    e2fsck -fn "$root_partition" || fail 'root filesystem check failed'
+    fsck.vfat -n "$boot_partition" || fail 'boot filesystem check failed'
+    printf 'Verified image, filesystem, Wi-Fi, SSH, account, hostname and persistent boot logs.\n'
+}
+
+usage() {
+    printf 'Usage: flash-pizero /dev/sdX\nFlashes a removable SD card with pinned Raspberry Pi OS Lite for Pi Zero W.\nUses the current Wi-Fi connection, asks for the Pi password, and erases the entire selected card.\n'
+}
+
+if [[ ${1:-} == --root ]]; then
+    [[ $# -eq 4 ]] || fail 'invalid internal arguments'
+    root_flash "$2" "$3" "$4"
+    exit
+fi
+if [[ ${1:-} == --help || ${1:-} == -h ]]; then usage; exit; fi
+[[ $# -eq 1 && $1 == /dev/* ]] || { usage >&2; exit 2; }
+for cmd in lsblk nmcli curl sha256sum openssl sudo xz dd blockdev partprobe udevadm parted e2fsck resize2fs mount umount mountpoint blkid sfdisk fsck.vfat udisksctl; do
+    command -v "$cmd" > /dev/null || fail "missing dependency: $cmd"
+done
+[[ -t 0 ]] || fail 'run from an interactive terminal to confirm the card and enter its password'
+device=$(readlink -f -- "$1")
+check_device "$device"
+connection=$(nmcli -t -f DEVICE,TYPE,STATE device status | awk -F: '$2 == "wifi" && $3 == "connected" {print $1; exit}')
+[[ -n $connection ]] || fail 'connect the laptop to the intended Wi-Fi network first'
+profile=$(nmcli -g GENERAL.CONNECTION device show "$connection")
+ssid=$(nmcli -g 802-11-wireless.ssid connection show "$profile")
+psk=$(nmcli -s -g 802-11-wireless-security.psk connection show "$profile")
+[[ -n $ssid && -n $psk && $ssid != *$'\n'* && $psk != *$'\n'* ]] || fail 'cannot read the connected Wi-Fi SSID and password from NetworkManager'
+printf 'Card: %s; Wi-Fi: %s; Pi: %s@%s.local\n' "$device" "$ssid" "$USERNAME" "$HOSTNAME"
+read -r -p "Type $device to ERASE it: " confirmation
+[[ $confirmation == "$device" ]] || fail 'card confirmation did not match'
+read -r -s -p 'New Pi account password: ' password
+printf '\n'
+[[ -n $password && $password != *$'\n'* ]] || fail 'Pi password cannot be empty or contain newlines'
+read -r -s -p 'Repeat Pi account password: ' repeated
+printf '\n'
+[[ $password == "$repeated" ]] || fail 'Pi passwords did not match'
+unset repeated
+password_hash=$(printf '%s' "$password" | openssl passwd -6 -stdin)
+unset password
+workdir=$(mktemp -d)
+cleanup() { rm -rf -- "$workdir"; }
+trap cleanup EXIT
+printf '%s\n' "$USERNAME" "$HOSTNAME" "$ssid" "$psk" "$password_hash" > "$workdir/settings"
+chmod 600 "$workdir/settings"
+unset psk password_hash
+cache="${XDG_CACHE_HOME:-$HOME/.cache}/flash-pizero"
+mkdir -p "$cache"
+archive="$cache/$IMAGE"
+if [[ ! -f $archive ]] || ! printf '%s  %s\n' "$ARCHIVE_SHA256" "$archive" | sha256sum -c - >/dev/null 2>&1; then
+    printf 'Downloading pinned official Raspberry Pi OS Lite image...\n'
+    curl --fail --location --retry 3 --output "$archive.part" "$IMAGE_URL"
+    printf '%s  %s\n' "$ARCHIVE_SHA256" "$archive.part" | sha256sum -c - || fail 'downloaded image checksum differs from pinned release'
+    mv -- "$archive.part" "$archive"
+fi
+sudo -v
+sudo bash "$0" --root "$device" "$archive" "$workdir"
+udisksctl power-off -b "$device"
+printf 'Card ejected. Insert it into the Pi, then ssh %s@%s.local after first boot.\n' "$USERNAME" "$HOSTNAME"
